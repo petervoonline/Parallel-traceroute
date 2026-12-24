@@ -33,6 +33,12 @@ int main(int argc, char* argv[]) {
 		WSACleanup();
 		return 1;
 	}
+	if (!tr.run()) {
+		WSACleanup();
+		return 1;
+	}
+	tr.print();
+	printf("Total execution time: %d ms\n", (int)(tr.elapsed() * 1000));
 	WSACleanup();
 	return 0;
 }

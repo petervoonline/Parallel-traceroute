@@ -202,3 +202,163 @@ bool Tracer::send_probe(int ttl) {
 	hops[ttl].probes++;
 	return true;
 }
+
+//timeout from the closest replied hops below and above
+double Tracer::neighbor_rto(int ttl) {
+	double below = -1;
+	double above = -1;
+	for (int t = ttl - 1; t >= 1; t--) {
+		if (hops[t].replied) {
+			below = hops[t].rtt / 1000;
+			break;
+		}
+	}
+	for (int t = ttl + 1; t <= MAX_HOPS; t++) {
+		if (hops[t].replied) {
+			above = hops[t].rtt / 1000;
+			break;
+		}
+	}
+	double rto;
+	if (below >= 0 && above >= 0) {
+		rto = below + above; //double the average
+	}
+	else if (above >= 0) {
+		rto = 2 * above;
+	}
+	else {
+		return DEFAULT_RTO;
+	}
+	return max(rto, MIN_RTO);
+}
+
+void Tracer::recv_icmp() {
+	u_char buf[MAX_REPLY_SIZE];
+	int bytes = recvfrom(sock, (char*)buf, MAX_REPLY_SIZE, 0, NULL, NULL);
+	if (bytes == SOCKET_ERROR) {
+		return;
+	}
+	double now = elapsed();
+	IPHeader* router_ip_hdr = (IPHeader*)buf;
+	int ip_len = router_ip_hdr->h_len * 4;
+	if (bytes < ip_len + ICMP_HDR_SIZE) {
+		return;
+	}
+	ICMPHeader* router_icmp_hdr = (ICMPHeader*)(buf + ip_len);
+	ICMPHeader* probe; //echo request header that was sent
+	if (router_icmp_hdr->type == ICMP_ECHO_REPLY) {
+		probe = router_icmp_hdr;
+	}
+	else {
+		//errors carry the original IP and ICMP headers after their own
+		if (bytes < ip_len + ICMP_HDR_SIZE + IP_HDR_SIZE) {
+			return;
+		}
+		IPHeader* orig_ip_hdr = (IPHeader*)(buf + ip_len + ICMP_HDR_SIZE);
+		int orig_len = orig_ip_hdr->h_len * 4;
+		if (bytes < ip_len + ICMP_HDR_SIZE + orig_len + ICMP_HDR_SIZE || orig_ip_hdr->protocol != IPPROTO_ICMP) {
+			return;
+		}
+		probe = (ICMPHeader*)(buf + ip_len + ICMP_HDR_SIZE + orig_len);
+	}
+	int ttl = probe->seq;
+	if (probe->id != id || ttl < 1 || ttl > MAX_HOPS || hops[ttl].replied) {
+		return;
+	}
+
+	Hop& h = hops[ttl];
+	h.replied = true;
+	h.ip = router_ip_hdr->source_ip;
+	h.rtt = (now - h.tx_time) * 1000;
+	h.type = router_icmp_hdr->type;
+	h.code = router_icmp_hdr->code;
+	heap.remove(ttl);
+	//echo reply or error ends the path
+	if (h.type != ICMP_TTL_EXPIRED && ttl < last_hop) {
+		last_hop = ttl;
+		for (int t = ttl + 1; t <= MAX_HOPS; t++) {
+			heap.remove(t);
+		}
+	}
+
+	//waiting hops get new timeouts from this reply
+	for (int t = 1; t <= last_hop; t++) {
+		if (heap.contains(t)) {
+			hops[t].rto = neighbor_rto(t);
+			heap.update(t, hops[t].tx_time + hops[t].rto);
+		}
+	}
+}
+
+//every hop has a reply or used all probes, and dns is done
+bool Tracer::finished() {
+	for (int t = 1; t <= last_hop; t++) {
+		if (!hops[t].replied && heap.contains(t)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool Tracer::run() {
+	for (int ttl = 1; ttl <= MAX_HOPS; ttl++) {
+		if (!send_probe(ttl)) {
+			return false;
+		}
+		heap.push(ttl, hops[ttl].tx_time + hops[ttl].rto);
+	}
+	while (!finished()) {
+		//wake up at the next retx or dns timeout
+		double now = elapsed();
+		double wake = now + DNS_TIMEOUT;
+		if (!heap.empty()) {
+			wake = min(wake, heap.top_time());
+		}
+		double wait = max(0.0, wake - now);
+		fd_set fd;
+		FD_ZERO(&fd);
+		FD_SET(sock, &fd);
+		struct timeval timeout;
+		timeout.tv_sec = (long)wait;
+		timeout.tv_usec = (long)((wait - timeout.tv_sec) * 1e6);
+		if (select(0, &fd, NULL, NULL, &timeout) == SOCKET_ERROR) {
+			printf("select failed with %d\n", WSAGetLastError());
+			return false;
+		}
+		if (FD_ISSET(sock, &fd)) {
+			recv_icmp();
+		}
+
+		now = elapsed();
+		while (!heap.empty() && heap.top_time() <= now) {
+			int ttl = heap.pop();
+			//no more probes, hop gets *
+			if (hops[ttl].probes == MAX_PROBES) {
+				continue;
+			}
+			hops[ttl].rto = neighbor_rto(ttl);
+			if (!send_probe(ttl)) {
+				return false;
+			}
+			heap.push(ttl, hops[ttl].tx_time + hops[ttl].rto);
+		}
+	}
+	return true;
+}
+
+void Tracer::print() {
+	for (int t = 1; t <= last_hop; t++) {
+		Hop& h = hops[t];
+		if (!h.replied) {
+			printf("%2d *\n", t);
+			continue;
+		}
+		struct in_addr addr;
+		addr.s_addr = h.ip;
+		printf("%2d %s (%s) %.3f ms (%d)", t, h.name, inet_ntoa(addr), h.rtt, h.probes);
+		if (h.type != ICMP_TTL_EXPIRED && h.type != ICMP_ECHO_REPLY) {
+			printf(" other error: code %d, type %d", h.code, h.type);
+		}
+		printf("\n");
+	}
+}
