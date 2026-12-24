@@ -2,7 +2,7 @@
  * CSCE 612
  * Fall 2026
  */
-#include "pch.h"
+#include "trace.h"
 
 int main(int argc, char* argv[]) {
 	if (argc != 2) {
@@ -14,6 +14,7 @@ int main(int argc, char* argv[]) {
 		printf("Failed to start Winsock\n");
 		return 1;
 	}
+	Tracer tr;
 	//target can be an IP or a hostname
 	DWORD ip = inet_addr(argv[1]);
 	if (ip == INADDR_NONE) {
@@ -28,6 +29,10 @@ int main(int argc, char* argv[]) {
 	struct in_addr addr;
 	addr.s_addr = ip;
 	printf("Tracerouting to %s...\n", inet_ntoa(addr));
+	if (!tr.open(ip)) {
+		WSACleanup();
+		return 1;
+	}
 	WSACleanup();
 	return 0;
 }
