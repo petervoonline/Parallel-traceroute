@@ -126,6 +126,7 @@
     <ClCompile Include="traceroute.cpp" />
     <ClCompile Include="pch.cpp" />
     <ClCompile Include="trace.cpp" />
+    <ClCompile Include="dns.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="pch.h" />

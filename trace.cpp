@@ -280,6 +280,7 @@ void Tracer::recv_icmp() {
 			heap.remove(t);
 		}
 	}
+	send_dns(ttl);
 
 	//waiting hops get new timeouts from this reply
 	for (int t = 1; t <= last_hop; t++) {
@@ -290,10 +291,39 @@ void Tracer::recv_icmp() {
 	}
 }
 
+void Tracer::send_dns(int ttl) {
+	Hop& h = hops[ttl];
+	char buf[MAX_DNS_SIZE];
+	int size = make_ptr_query(buf, h.ip, ttl);
+	h.dns_time = elapsed();
+	if (size == -1 || sendto(dns_sock, buf, size, 0, (struct sockaddr*)&dns_server, sizeof(dns_server)) == SOCKET_ERROR) {
+		h.dns_done = true;
+	}
+}
+
+void Tracer::recv_dns() {
+	unsigned char buf[MAX_DNS_SIZE];
+	int bytes = recvfrom(dns_sock, (char*)buf, MAX_DNS_SIZE, 0, NULL, NULL);
+	if (bytes < (int)sizeof(fixed_dns_header)) {
+		return;
+	}
+	//txid tells which hop the reply is for
+	fixed_dns_header* fdh = (fixed_dns_header*)buf;
+	int ttl = ntohs(fdh->id);
+	if (ttl < 1 || ttl > MAX_HOPS || !hops[ttl].replied || hops[ttl].dns_done) {
+		return;
+	}
+	parse_ptr_reply(buf, bytes, hops[ttl].name);
+	hops[ttl].dns_done = true;
+}
+
 //every hop has a reply or used all probes, and dns is done
 bool Tracer::finished() {
 	for (int t = 1; t <= last_hop; t++) {
 		if (!hops[t].replied && heap.contains(t)) {
+			return false;
+		}
+		if (hops[t].replied && !hops[t].dns_done) {
 			return false;
 		}
 	}
@@ -314,10 +344,16 @@ bool Tracer::run() {
 		if (!heap.empty()) {
 			wake = min(wake, heap.top_time());
 		}
+		for (int t = 1; t <= last_hop; t++) {
+			if (hops[t].replied && !hops[t].dns_done) {
+				wake = min(wake, hops[t].dns_time + DNS_TIMEOUT);
+			}
+		}
 		double wait = max(0.0, wake - now);
 		fd_set fd;
 		FD_ZERO(&fd);
 		FD_SET(sock, &fd);
+		FD_SET(dns_sock, &fd);
 		struct timeval timeout;
 		timeout.tv_sec = (long)wait;
 		timeout.tv_usec = (long)((wait - timeout.tv_sec) * 1e6);
@@ -327,6 +363,9 @@ bool Tracer::run() {
 		}
 		if (FD_ISSET(sock, &fd)) {
 			recv_icmp();
+		}
+		if (FD_ISSET(dns_sock, &fd)) {
+			recv_dns();
 		}
 
 		now = elapsed();
@@ -341,6 +380,11 @@ bool Tracer::run() {
 				return false;
 			}
 			heap.push(ttl, hops[ttl].tx_time + hops[ttl].rto);
+		}
+		for (int t = 1; t <= last_hop; t++) {
+			if (hops[t].replied && !hops[t].dns_done && now - hops[t].dns_time >= DNS_TIMEOUT) {
+				hops[t].dns_done = true;
+			}
 		}
 	}
 	return true;
