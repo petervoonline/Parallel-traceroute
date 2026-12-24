@@ -1,7 +1,3 @@
-/* Peter Vo
- * CSCE 612
- * Fall 2026
- */
 #include "dns.h"
 
 // parse uncompressed and compressed dns names

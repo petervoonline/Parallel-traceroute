@@ -1,8 +1,3 @@
-/* Peter Vo
- * CSCE 612
- * Fall 2026
- */
-
 #ifndef DNS_H
 #define DNS_H
 
